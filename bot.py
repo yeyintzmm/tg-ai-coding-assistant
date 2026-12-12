@@ -1,16 +1,27 @@
 """Telegram AI Chat & Coding Assistant — powered by Ashna.ai (OpenAI-compatible API) with Supabase chat history.
 
-Env vars:
+Env vars (loaded from .env automatically if present):
   TELEGRAM_BOT_TOKEN  - from @BotFather
   ASHNA_API_KEY       - from https://app.ashna.ai/account?tab=api
   ASHNA_BASE_URL      - default https://api.ashna.ai/v1/api
   ASHNA_MODEL         - default glm-5.3-flash (pin any catalog model)
-  SUPABASE_URL        - https://<ref>.supabase.co
-  SUPABASE_SERVICE_KEY- service_role key (server-side only)
+  SUPABASE_DB_URL     - postgres connection string (Session pooler, port 5432)
   ALLOWED_TELEGRAM_IDS- optional comma-separated allowlist (empty = open)
 """
 import os, asyncio, logging, textwrap
-from datetime import date
+
+# Load .env file if present (no third-party dependency needed)
+from pathlib import Path
+
+if not os.environ.get("SUPABASE_DB_URL"):
+    env_file = Path(__file__).with_name(".env")
+    if env_file.exists():
+        for line in env_file.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 import httpx
 import asyncpg
@@ -21,12 +32,29 @@ from telegram.ext import Application, CommandHandler, MessageHandler, ContextTyp
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("tg-ai-bot")
 
+# --- fail fast with clear messages if config is missing ---
+_missing = [k for k in ("TELEGRAM_BOT_TOKEN", "ASHNA_API_KEY", "SUPABASE_DB_URL") if not os.environ.get(k)]
+if _missing:
+    raise SystemExit(
+        f"Missing required env vars: {', '.join(_missing)}\n"
+        "Create a .env file (copy .env.example) or export them, then rerun."
+    )
+
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 ASHNA_API_KEY = os.environ["ASHNA_API_KEY"]
 ASHNA_BASE_URL = os.environ.get("ASHNA_BASE_URL", "https://api.ashna.ai/v1/api").rstrip("/")
 DEFAULT_MODEL = os.environ.get("ASHNA_MODEL", "glm-5.3-flash")
-SUPABASE_DB_URL = os.environ["SUPABASE_DB_URL"]  # postgres connection string (session pooler)
+SUPABASE_DB_URL = os.environ["SUPABASE_DB_URL"]  # postgresql://... (session pooler)
 ALLOWED = {int(x) for x in os.environ.get("ALLOWED_TELEGRAM_IDS", "").replace(" ", "").split(",") if x}
+
+# Normalize common mistakes: allow libpq-style postgres:// and render-style URLs
+if SUPABASE_DB_URL.startswith("postgres://"):
+    SUPABASE_DB_URL = SUPABASE_DB_URL.replace("postgres://", "postgresql://", 1)
+if not SUPABASE_DB_URL.startswith(("postgresql://", "postgres://")):
+    raise SystemExit(
+        "SUPABASE_DB_URL must start with postgresql:// — e.g. "
+        "postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres"
+    )
 
 MAX_HISTORY = 12          # messages of context sent to the model
 MAX_TG_LEN = 3900         # telegram message limit (safety margin)
@@ -99,9 +127,10 @@ async def db_reset_conversation(tg_user_id: int) -> None:
 async def db_get_model(tg_user_id: int) -> str:
     async with pool.acquire() as c:
         row = await c.fetchrow(
-            """insert into tg_user_settings (tg_user_id) values ($1)
+            """insert into tg_user_settings (tg_user_id, model) values ($1,$2)
                on conflict (tg_user_id) do nothing;
-               select model from tg_user_settings where tg_user_id=$1""", tg_user_id)
+               select model from tg_user_settings where tg_user_id=$1""",
+            tg_user_id, DEFAULT_MODEL)
         return row["model"]
 
 
@@ -156,12 +185,22 @@ def split_message(text: str) -> list[str]:
     return parts
 
 
+async def send_reply(update: Update, text: str) -> None:
+    """Send reply; fall back to plain text if Markdown parsing fails."""
+    parts = split_message(text)
+    for i, part in enumerate(parts):
+        try:
+            await update.message.reply_text(part, parse_mode=ParseMode.MARKDOWN)
+        except Exception:
+            await update.message.reply_text(part)
+
+
 async def cmd_start(update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
     if ALLOWED and update.effective_user.id not in ALLOWED:
         return
     await db_upsert_user(update.effective_user)
     await update.message.reply_text(
-        "👋 I'm your *AI Chat & Coding Assistant* (powered by Ashna.ai).\n\n"
+        "👋 I'm your *AI Chat \& Coding Assistant* (powered by Ashna.ai).\n\n"
         "Just send me any question or code task — I keep context for 2h per chat.\n\n"
         "Commands:\n"
         "/new – start a fresh conversation\n"
@@ -176,7 +215,7 @@ async def cmd_new(update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text("✨ New conversation started.")
 
 
-MODELS = ["glm-5.3-flash", "ashna-x1"]  # edit to any model from /models catalog
+MODELS = ["glm-5.3-flash", "ashna-x1"]  # edit to any model from the catalog
 
 
 async def cmd_model(update: Update, _: ContextTypes.DEFAULT_TYPE) -> None:
@@ -207,7 +246,7 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     model = await db_get_model(user.id)
-    cid, new_conv = await db_get_or_create_conversation(user.id)
+    cid, _new_conv = await db_get_or_create_conversation(user.id)
     history = await db_get_history(cid)
 
     await update.message.chat.send_action(ChatAction.TYPING)
@@ -237,15 +276,7 @@ async def handle_message(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None
         typing_task.cancel()
 
     await db_save_messages(cid, text, answer)
-    prefix = "" if not new_conv else ""
-    for i, part in enumerate(split_message(prefix + answer)):
-        if i == 0:
-            await update.message.reply_text(part, parse_mode=ParseMode.MARKDOWN)
-        else:
-            await update.message.reply_text(part)
-
-    # Markdown parse failures (common with code-heavy replies): retry as plain text
-    # handled by fallback below
+    await send_reply(update, answer)
 
 
 async def safe_handle(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -265,14 +296,19 @@ async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def main() -> None:
     global pool
-    pool = await asyncpg.create_pool(SUPABASE_DB_URL, min_size=1, max_size=5)
+    log.info("Connecting to Supabase Postgres...")
+    pool = await asyncpg.create_pool(
+        SUPABASE_DB_URL, min_size=1, max_size=5, ssl="require",
+        statement_cache_size=0,  # required for Supabase pooler (pgbouncer)
+    )
+    log.info("Database connected ✓")
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, safe_handle))
     app.add_error_handler(on_error)
-    log.info("Bot starting (polling)...")
+    log.info("Bot starting (polling)... Send /start to @your_bot on Telegram.")
     await app.initialize()
     await app.start()
     await app.updater.start_polling(drop_pending_updates=True)
